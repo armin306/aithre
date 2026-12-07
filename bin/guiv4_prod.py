@@ -4,6 +4,7 @@ import argparse
 import logging
 import os
 import platform
+import subprocess
 from datetime import datetime
 
 parser = argparse.ArgumentParser()
@@ -11,6 +12,13 @@ parser.add_argument("--dev", help="Development mode for running the GUI outside 
 parser.add_argument("--bluesky", help="Use Bluesky client instead of messy caput/get.", action="store_true")
 parser.add_argument("--blueapi", help="Option to use blueapi client instead/aswell as bluesky directly.", action="store_true")
 parser.add_argument("--rtc6", help="Acquire the RTC6 board. Off by default; not supported on Windows.", action="store_true")
+parser.add_argument(
+    "--oav-mirror-x",
+    help="Whether the OAV image is mirrored left/right, so click-to-move flips X to match. "
+    "'auto' (default) reads LA18L-DI-OAV-01:CAM:GC_ReverseX on each click.",
+    choices=["auto", "on", "off"],
+    default="auto",
+)
 parser.add_argument("--beampos", help="Override beam position, format: X,Y (e.g. --beampos 1644,1232)", type=str, default=None)
 args = parser.parse_args()
 
@@ -151,6 +159,34 @@ beamY = 1232
 if beampos_override is not None:
     beamX, beamY = beampos_override
     logger.info(f"Beam position overridden via --beampos: beamX={beamX}, beamY={beamY}")
+
+
+def oav_mirrored_x():
+    """Returns True if the OAV image is mirrored left/right (camera GC_ReverseX on).
+
+    Set with --oav-mirror-x. In 'auto' mode the camera PV is read each time, so
+    click-to-move stays correct if GC_ReverseX is changed or lost on an IOC restart.
+    """
+    if args.oav_mirror_x == "on":
+        return True
+    if args.oav_mirror_x == "off" or dev_mode:
+        return False
+    # Not ca.caget: that retries forever if the PV can't be read, which would hang the GUI.
+    try:
+        result = subprocess.run(
+            ["caget", "-t", pv.oav_reverse_x], capture_output=True, text=True, timeout=2
+        )
+        value = result.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        value = ""
+    if value.lower() in ("1", "yes", "on", "true", "enable", "enabled"):
+        return True
+    if value.lower() in ("0", "no", "off", "false", "disable", "disabled"):
+        return False
+    logger.warning(f"OAV: Could not read {pv.oav_reverse_x} (got '{value}'), assuming image is not mirrored")
+    return False
+
+
 feed_width = 4024 if dev_mode else int(ca.caget(pv.oav_max_x)) # reason for keeping full res is to save high def images
 display_width = 600 if dev_mode else 2012  # 2012 - emit at half res as too big for display
 display_height = 240 if dev_mode else 1528  # 1518
@@ -781,7 +817,10 @@ class MainWindow(QtWidgets.QMainWindow):
             z_curr = float(ca.caget(pv.gonio_z_rbv))
             omega = float(ca.caget(pv.omega_rbv))
             logger.info(f"Clicked at x={x}, y={y}")
-            Xmove = x_curr + ((x - self.xcent) * (calibrate / self.zoomclickcal))
+            # When the image is mirrored in X, a click to the right of the beam
+            # means the sample must move the other way.
+            x_sign = -1 if oav_mirrored_x() else 1
+            Xmove = x_curr + x_sign * ((x - self.xcent) * (calibrate / self.zoomclickcal))
             Ymove = y_curr + (math.sin(math.radians(omega)) * ((y - self.ycent) * (calibrate / self.zoomclickcal)))
             Zmove = z_curr + (math.cos(math.radians(omega)) * ((y - self.ycent) * (calibrate / self.zoomclickcal)))
             logger.info(f"Moving to X={Xmove}, Y={Ymove}, Z={Zmove}")
